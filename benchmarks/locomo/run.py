@@ -43,13 +43,15 @@ from dotenv import load_dotenv
 from tqdm import tqdm
 
 from benchmarks.common.llm_client import LLMClient
-from benchmarks.common.mem0_client import Mem0Client, format_search_results
+from benchmarks.common.mem0_client import Mem0Client, dedupe_memories, format_search_results
 from benchmarks.common.metrics import (
     compute_latency_by_cutoff,
     compute_latency_summary,
     compute_overall_metrics,
+    compute_token_usage_by_cutoff,
     locomo_f1,
     print_latency_by_cutoff,
+    print_token_usage_by_cutoff,
 )
 from benchmarks.common.schema import (
     CutoffResult,
@@ -91,7 +93,9 @@ load_dotenv(override=True)
 DATASET_URL = "https://raw.githubusercontent.com/snap-research/locomo/main/data/locomo10.json"
 DEFAULT_DATASET_DIR = "datasets/locomo"
 DEFAULT_DATASET_FILE = "locomo10.json"
-CHUNK_SIZE = 8  # turns per ingestion chunk
+# POLAR_CODE: env 覆盖以支持 chunk 粒度 A/B（方案3：8→16 摊薄 ADDITIVE 模板开销）。
+# 默认 8 保持既有行为；checkpoint 文件记录 chunk_size，改值不会误复用旧 checkpoint。
+CHUNK_SIZE = int(os.getenv("LOCOMO_CHUNK_SIZE", "8"))  # turns per ingestion chunk
 
 
 # ===============================================================================
@@ -408,6 +412,7 @@ async def process_question(
     predict_only: bool,
     logger: Any,
     score_debug: bool = False,
+    enable_token_usage: bool = False,
 ) -> dict[str, Any]:
     """Process a single question: search + answer + judge at multiple cutoffs.
 
@@ -478,11 +483,12 @@ async def process_question(
         c_results = await mem0.search(question, user_id, top_k=c, score_debug=score_debug)
         c_search_latency = (time.monotonic() - c_search_start) * 1000
         sliced, _ = format_search_results(c_results)
+        sliced = dedupe_memories(sliced)  # POLAR_TOKEN_OPT B: 文本级去重(当前库为 no-op)
 
         # Generate answer
         gen_prompt = get_answer_generation_prompt(question, sliced, reference_date=reference_date_human, user_profile=user_profile)
         gen_start = time.monotonic()
-        generated_answer = await answerer.generate(system="", user=gen_prompt)
+        generated_answer, gen_usage = await answerer.generate_ex(system="", user=gen_prompt)
         generation_latency = (time.monotonic() - gen_start) * 1000
         if "ANSWER:" in generated_answer:
             generated_answer = generated_answer.rsplit("ANSWER:", 1)[-1].strip()
@@ -494,7 +500,7 @@ async def process_question(
             judge_prompt = get_judge_prompt(category, question, processed_answer, generated_answer)
 
         judge_start = time.monotonic()
-        raw = await judge_llm.generate_structured(
+        raw, judge_usage = await judge_llm.generate_structured_ex(
             system=JUDGE_SYSTEM_PROMPT,
             user=judge_prompt,
         )
@@ -523,6 +529,11 @@ async def process_question(
             "generation_latency_ms": round(generation_latency, 1),
             "latency_ms": round(c_search_latency + generation_latency, 1),
         }
+        # Token usage capture is opt-in (--enable-token-usage); when off, keep the
+        # per-question result free of usage fields entirely.
+        if enable_token_usage:
+            cutoff_results[label]["answer_usage"] = gen_usage
+            cutoff_results[label]["judge_usage"] = judge_usage
 
     result["cutoff_results"] = cutoff_results
     # Total time = primary search (top_k) + ONE answer generation at the largest
@@ -572,14 +583,14 @@ async def apply_locomo_judge_to_saved_result(
         ev_ctx = ev_ctx.strip()
 
     for c in cutoffs:
-        sliced = formatted[:c]
+        sliced = dedupe_memories(formatted[:c])  # POLAR_TOKEN_OPT B
         label = cutoff_label(c)
 
         gen_prompt = get_answer_generation_prompt(
             question, sliced, reference_date=reference_date_human, user_profile=user_profile,
         )
         gen_start = time.monotonic()
-        generated_answer = await answerer.generate(system="", user=gen_prompt)
+        generated_answer, gen_usage = await answerer.generate_ex(system="", user=gen_prompt)
         generation_latency = (time.monotonic() - gen_start) * 1000
         if "ANSWER:" in generated_answer:
             generated_answer = generated_answer.rsplit("ANSWER:", 1)[-1].strip()
@@ -591,7 +602,7 @@ async def apply_locomo_judge_to_saved_result(
         else:
             judge_prompt = get_judge_prompt(category, question, processed_answer, generated_answer)
 
-        raw = await judge_llm.generate_structured(
+        raw, judge_usage = await judge_llm.generate_structured_ex(
             system=JUDGE_SYSTEM_PROMPT,
             user=judge_prompt,
         )
@@ -612,6 +623,8 @@ async def apply_locomo_judge_to_saved_result(
             "generated_answer": generated_answer,
             "memories_evaluated": len(sliced),
             "reason": raw.get("reasoning", "") if isinstance(raw, dict) else "",
+            "answer_usage": gen_usage,
+            "judge_usage": judge_usage,
             "search_latency_ms": None,
             "generation_latency_ms": round(generation_latency, 1),
             "latency_ms": None,
@@ -791,6 +804,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--resume", action="store_true", help="Resume from checkpoint")
     parser.add_argument("--debug", action="store_true", help="Verbose logging")
     parser.add_argument("--score-debug", action="store_true", help="Include score breakdowns in output")
+    parser.add_argument("--enable-token-usage", action="store_true",
+                        help="Enable token usage statistics: capture per-question answerer/judge usage, "
+                             "print run-level + per-cutoff summaries, and write them to the result JSON. "
+                             "Default off; can also be enabled via LOCOMO_ENABLE_TOKEN_USAGE=1.")
     parser.add_argument("--dataset-path", default=None, help="Path to local locomo10.json")
     parser.add_argument("--run-id", default=None, help="Reuse a specific run_id for resume")
     parser.add_argument("--categories", default="1,2,3,4", help="Comma-separated categories")
@@ -810,6 +827,9 @@ def parse_args() -> argparse.Namespace:
     # CLI args take precedence; fall back to .env, then built-in defaults
     args.answerer_model = args.answerer_model or os.getenv("ANSWERER_MODEL") or "gpt-5"
     args.judge_model = args.judge_model or os.getenv("JUDGE_MODEL") or "gpt-5"
+    # Token usage statistics are opt-in; also honor LOCOMO_ENABLE_TOKEN_USAGE from env/.env.
+    args.enable_token_usage = args.enable_token_usage or os.getenv(
+        "LOCOMO_ENABLE_TOKEN_USAGE", "").strip().lower() in ("1", "true", "yes", "on")
     return args
 
 
@@ -923,6 +943,19 @@ async def async_main() -> None:
 
         run_id_meta = args.run_id or run_id
 
+        token_usage = None
+        token_usage_by_cutoff = None
+        if args.enable_token_usage:
+            token_usage = {
+                "answerer": answerer.get_usage_summary(),
+                "judge": judge_llm.get_usage_summary(),
+            }
+            print(f"\nToken usage (answerer): {token_usage['answerer']}")
+            print(f"Token usage (judge):    {token_usage['judge']}")
+
+            token_usage_by_cutoff = compute_token_usage_by_cutoff(all_evaluations, cutoff_labels)
+            print_token_usage_by_cutoff(token_usage_by_cutoff, cutoff_labels)
+
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         unified_path = os.path.join(args.output_dir, f"locomo_results_{timestamp}.json")
         save_result_json(unified_path, {
@@ -942,6 +975,8 @@ async def async_main() -> None:
             },
             "metrics_by_cutoff": metrics,
             "latency_by_cutoff": latency_by_cutoff,
+            "token_usage": token_usage,
+            "token_usage_by_cutoff": token_usage_by_cutoff,
             "evaluations": all_evaluations,
         })
         print(f"\nResults saved to: {unified_path}")
@@ -1070,6 +1105,7 @@ async def async_main() -> None:
                     predict_only=args.predict_only,
                     logger=logger,
                     score_debug=args.score_debug,
+                    enable_token_usage=args.enable_token_usage,
                 )
 
                 # Save per-question result
@@ -1125,6 +1161,19 @@ async def async_main() -> None:
             print_latency_by_cutoff(latency_by_cutoff, cutoff_labels)
 
             # Save unified result
+            token_usage = None
+            token_usage_by_cutoff = None
+            if args.enable_token_usage:
+                token_usage = {
+                    "answerer": answerer.get_usage_summary(),
+                    "judge": judge_llm.get_usage_summary(),
+                }
+                print(f"\nToken usage (answerer): {token_usage['answerer']}")
+                print(f"Token usage (judge):    {token_usage['judge']}")
+
+                token_usage_by_cutoff = compute_token_usage_by_cutoff(all_evaluations, cutoff_labels)
+                print_token_usage_by_cutoff(token_usage_by_cutoff, cutoff_labels)
+
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
             unified_path = os.path.join(args.output_dir, f"locomo_results_{timestamp}.json")
             save_result_json(unified_path, {
@@ -1144,6 +1193,8 @@ async def async_main() -> None:
                 "metrics_by_cutoff": metrics,
                 "latency": latency,
                 "latency_by_cutoff": latency_by_cutoff,
+                "token_usage": token_usage,
+                "token_usage_by_cutoff": token_usage_by_cutoff,
                 "evaluations": all_evaluations,
             })
             print(f"\nResults saved to: {unified_path}")

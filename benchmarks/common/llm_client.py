@@ -64,6 +64,14 @@ class LLMClient:
         # (forwarded via extra_body chat_template_kwargs for DashScope qwen3)
         self.enable_thinking = enable_thinking
         self._client: Any = None
+        # Running token-usage totals across every successful call on this client
+        # (answerer / judge). Reported via get_usage_summary() at run end.
+        self._usage_totals: dict[str, int] = {
+            "calls": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+        }
 
         if self.provider == "anthropic":
             self._init_anthropic(api_key)
@@ -145,6 +153,54 @@ class LLMClient:
     # Text generation
     # -------------------------------------------------------------------------
 
+    def _record_usage(self, usage: dict | None) -> dict:
+        """Normalize a provider usage payload and accumulate it into the
+        per-client running totals. Returns the normalized dict."""
+        normalized: dict[str, Any] = {
+            "prompt_tokens": None,
+            "completion_tokens": None,
+            "total_tokens": None,
+        }
+        if usage:
+            for k in normalized:
+                v = usage.get(k)
+                normalized[k] = int(v) if v is not None else None
+            self._usage_totals["calls"] += 1
+            for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                if normalized[k] is not None:
+                    self._usage_totals[k] += normalized[k]
+        return normalized
+
+    def _capture_openai_usage(self, resp: Any, usage_out: dict | None) -> None:
+        raw = getattr(resp, "usage", None)
+        usage = None
+        if raw is not None:
+            usage = raw.model_dump() if hasattr(raw, "model_dump") else dict(raw)
+        normalized = self._record_usage(usage)
+        if usage_out is not None:
+            usage_out.update(normalized)
+
+    def _capture_anthropic_usage(self, resp: Any, usage_out: dict | None) -> None:
+        raw = getattr(resp, "usage", None)
+        usage = None
+        if raw is not None:
+            d = raw.model_dump() if hasattr(raw, "model_dump") else dict(raw)
+            pt = d.get("input_tokens")
+            ct = d.get("output_tokens")
+            if pt is not None or ct is not None:
+                usage = {
+                    "prompt_tokens": pt,
+                    "completion_tokens": ct,
+                    "total_tokens": (pt or 0) + (ct or 0),
+                }
+        normalized = self._record_usage(usage)
+        if usage_out is not None:
+            usage_out.update(normalized)
+
+    def get_usage_summary(self) -> dict[str, Any]:
+        """Run-level token usage totals for this client (answerer / judge)."""
+        return {"model": self.model, "provider": self.provider, **self._usage_totals}
+
     async def generate(
         self,
         system: str,
@@ -163,11 +219,27 @@ class LLMClient:
         Returns:
             Generated text string.
         """
-        if self.provider == "anthropic":
-            return await self._generate_anthropic(system, user, temperature, max_tokens)
-        return await self._generate_openai(system, user, temperature, max_tokens)
+        text, _ = await self.generate_ex(system, user, temperature, max_tokens)
+        return text
 
-    async def _generate_openai(self, system: str, user: str, temperature: float, max_tokens: int) -> str:
+    async def generate_ex(
+        self,
+        system: str,
+        user: str,
+        temperature: float = 0,
+        max_tokens: int = 4096,
+    ) -> tuple[str, dict]:
+        """Like generate(), but also returns the normalized token usage dict
+        (keys: prompt_tokens / completion_tokens / total_tokens; values may be
+        None when the provider omits usage)."""
+        usage_out: dict = {}
+        if self.provider == "anthropic":
+            text = await self._generate_anthropic(system, user, temperature, max_tokens, usage_out=usage_out)
+        else:
+            text = await self._generate_openai(system, user, temperature, max_tokens, usage_out=usage_out)
+        return text, usage_out
+
+    async def _generate_openai(self, system: str, user: str, temperature: float, max_tokens: int, usage_out: dict | None = None) -> str:
         messages = []
         if system:
             messages.append({"role": "system", "content": system})
@@ -196,6 +268,7 @@ class LLMClient:
                         await asyncio.sleep(2 * (attempt + 1))
                         continue
                     return ""
+                self._capture_openai_usage(resp, usage_out)
                 return content.strip()
             except asyncio.TimeoutError:
                 logger.warning("Generation attempt %d/%d timed out", attempt + 1, self.max_retries)
@@ -205,7 +278,7 @@ class LLMClient:
                 await asyncio.sleep(2 * (attempt + 1))
         return ""
 
-    async def _generate_anthropic(self, system: str, user: str, temperature: float, max_tokens: int) -> str:
+    async def _generate_anthropic(self, system: str, user: str, temperature: float, max_tokens: int, usage_out: dict | None = None) -> str:
         for attempt in range(self.max_retries):
             try:
                 async with self.limiter:
@@ -222,6 +295,7 @@ class LLMClient:
                         timeout=self.timeout,
                     )
                 content = resp.content[0].text if resp.content else ""
+                self._capture_anthropic_usage(resp, usage_out)
                 return content.strip()
             except asyncio.TimeoutError:
                 logger.warning("Anthropic generation attempt %d/%d timed out", attempt + 1, self.max_retries)
@@ -258,9 +332,31 @@ class LLMClient:
         Returns:
             Parsed dict or Pydantic model instance.
         """
+        result, _ = await self.generate_structured_ex(
+            system, user, response_format, temperature, max_tokens,
+        )
+        return result
+
+    async def generate_structured_ex(
+        self,
+        system: str,
+        user: str,
+        response_format: type[T] | None = None,
+        temperature: float = 0,
+        max_tokens: int = 4096,
+    ) -> tuple[Any, dict]:
+        """Like generate_structured(), but also returns the normalized token
+        usage dict for the successful call."""
+        usage_out: dict = {}
         if self.provider == "anthropic":
-            return await self._generate_structured_anthropic(system, user, response_format, temperature, max_tokens)
-        return await self._generate_structured_openai(system, user, response_format, temperature, max_tokens)
+            result = await self._generate_structured_anthropic(
+                system, user, response_format, temperature, max_tokens, usage_out=usage_out,
+            )
+        else:
+            result = await self._generate_structured_openai(
+                system, user, response_format, temperature, max_tokens, usage_out=usage_out,
+            )
+        return result, usage_out
 
     async def _generate_structured_openai(
         self,
@@ -269,6 +365,7 @@ class LLMClient:
         response_format: type[T] | None,
         temperature: float,
         max_tokens: int,
+        usage_out: dict | None = None,
     ) -> Any:
         messages = []
         if system:
@@ -289,6 +386,7 @@ class LLMClient:
                         ),
                         timeout=self.timeout,
                     )
+                self._capture_openai_usage(resp, usage_out)
                 raw = resp.choices[0].message.content
                 if not raw:
                     if attempt < self.max_retries - 1:
@@ -328,6 +426,7 @@ class LLMClient:
         response_format: type[T] | None,
         temperature: float,
         max_tokens: int,
+        usage_out: dict | None = None,
     ) -> Any:
         # Anthropic doesn't have native JSON mode; instruct in system prompt
         json_system = system
@@ -349,6 +448,7 @@ class LLMClient:
                         self._client.messages.create(**kwargs),
                         timeout=self.timeout,
                     )
+                self._capture_anthropic_usage(resp, usage_out)
                 raw = resp.content[0].text if resp.content else ""
                 raw = raw.strip()
 

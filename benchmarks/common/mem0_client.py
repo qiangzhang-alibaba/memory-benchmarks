@@ -605,6 +605,27 @@ class Mem0Client:
 # ---------------------------------------------------------------------------
 
 
+def dedupe_memories(results: list[dict]) -> list[dict]:
+    """POLAR_TOKEN_OPT B: 按规范化文本去重(保留首个=最高分, 输入已按分数降序)。
+
+    防御性开关: LOCOMO_DEDUPE_CONTEXT=false 可关闭。实测当前库(ingest 侧已做
+    hash/LLM 去重)主检索窗重复率为 0, 本函数为 no-op, 不改变 prompt 与得分;
+    仅在库含文本级重复时生效, 避免重复条目占用窗口名额与 prompt tokens。
+    """
+    if os.getenv("LOCOMO_DEDUPE_CONTEXT", "true").strip().lower() in ("0", "false", "no", "off"):
+        return results
+    import re as _re_d
+    seen: set = set()
+    out: list[dict] = []
+    for r in results:
+        key = _re_d.sub(r"\s+", " ", str(r.get("memory", "")).strip().lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(r)
+    return out
+
+
 def format_search_results(search_results: list[dict]) -> tuple[list[dict], dict | None]:
     """Normalize search results into a clean format for benchmark output.
 

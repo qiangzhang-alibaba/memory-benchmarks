@@ -14,6 +14,8 @@ Category mapping:
     5 = adversarial (446 questions) — excluded from scoring
 """
 
+import os
+import re as _re
 from datetime import datetime as _datetime
 from typing import List
 
@@ -98,6 +100,37 @@ Work through Steps 1-7 silently in your head. Your ENTIRE response must be ONLY 
 """
 
 
+# POLAR_TOKEN_OPT A: 精简版答题模板(账本3 prompt 瘦身)。规则语义与
+# ANSWER_GENERATION_PROMPT 逐条对应(SCAN/ENTITY/COMBINE/SELECT/TEMPORAL/
+# INCLUDE/COMMIT + Misc), 仅去除冗余展开与重复示例, ~1542 -> ~460 tokens。
+# 默认关闭; 置 LOCOMO_SLIM_ANSWER_PROMPT=true 启用, 须经固定库配对验证。
+ANSWER_GENERATION_PROMPT_SLIM = """You are answering a question using retrieved memories from past conversations. Reason silently in your head \u2014 your response must contain ONLY the final answer.
+
+RULES:
+1. SCAN every memory top to bottom; relevant details are often scattered or late in the list. "User" refers to the person whose memories these are.
+2. VERIFY the entity: a memory about person B does not answer a question about person A. In two-person conversations both speakers' shared-conversation actions can be valid evidence, but the attribution must be correct.
+3. COMBINE facts across memories about the same topic. Decompose complex sentences into distinct facts \u2014 each could be the answer. Connect related facts (e.g., "nearby lake" + "Lake Tahoe is great for kayaking" \u2192 the lake is Tahoe).
+4. For listing/counting questions: extract EVERY distinct item from ALL memories, enumerate each instance with its date before counting, and de-duplicate (same event described twice counts once).
+5. Prefer the MOST SPECIFIC detail (proper name, title, number) over generic descriptions. Report what someone actually DID, not what was offered or available ("has not tried X yet" means X was NOT done). Repetition of a generic fact does not beat one specific answer. Re-read the question and answer exactly what it asks (aspect/type/kind).
+6. TEMPORAL: conversations occurred around {reference_date} (all events 2022\u20132024); compute time relative to it, never output 2025/2026, and use only dates stated in memories. "Shared/mentioned on date D" \u2192 look for events shortly BEFORE D. "How long" \u2192 find explicit start/end, then compute. With multiple similar events at different dates, list them with dates first: past tense + "the" \u2192 the instance closest before the reference date; future/plans \u2192 the earliest planned date. The DATE decides, not mention order or retrieval rank.
+7. INCLUDE items you are tempted to drop unless STRONGLY evidenced wrong \u2014 more supported items beat fewer. The question assumes something happened; find WHAT.
+8. ALWAYS answer from the memories; NEVER say "not specified/not mentioned/no record" and never return an empty answer when relevant memories exist. Never invent names, titles, places, or dates absent from the memories.
+9. Open-domain/opinion ("Would X do Y?", "Is X considered Z?"): follow the DIRECT causal reasoning in the memories; no elaborate counter-arguments. X does Y BECAUSE of Z \u2192 without Z, "likely no". Most recent attempt was a bad experience \u2192 "likely no" (recency outweighs historical positives). Trait questions: weigh ALL evidence incl. indirect references; some-but-weak evidence \u2192 a qualified degree ("somewhat"), not flat "no".
+10. Make reasonable deductions (store full of working people \u2192 employs many). You may NAME recognizable works/entities. Use domain knowledge to link facts (platform-exclusive game \u2192 owns that platform).
+
+{memories}
+
+Question: {question}
+
+Reason silently. Respond with ONLY the final answer on one line starting with "ANSWER:".
+"""
+
+# POLAR_TOKEN_OPT A(可选): 日期前缀紧凑化, "(Sunday, January 01, 2023)" -> "(2023-01-01)",
+# 每条记忆省 ~4 tokens。temporal 题依赖日期语义, 默认关闭, 单独配对验证后再启用。
+LOCOMO_COMPACT_DATES = os.getenv("LOCOMO_COMPACT_DATES", "").strip().lower() in ("1", "true", "yes", "on")
+LOCOMO_SLIM_ANSWER_PROMPT = os.getenv("LOCOMO_SLIM_ANSWER_PROMPT", "").strip().lower() in ("1", "true", "yes", "on")
+
+
 ANSWERER_MEMORY_LIMIT = 200
 
 
@@ -175,7 +208,10 @@ def get_answer_generation_prompt(
             memory = result.get("memory", "")
             created_at = result.get("created_at", "")
             if created_at:
-                date_str = _to_human_date(created_at)
+                if LOCOMO_COMPACT_DATES:
+                    date_str = created_at[:10]
+                else:
+                    date_str = _to_human_date(created_at)
                 lines.append(f"({date_str}) {memory}")
             else:
                 lines.append(f"(unknown date) {memory}")
@@ -188,7 +224,8 @@ def get_answer_generation_prompt(
         if profile_section:
             profile_section = profile_section + "\n\n"
 
-    return ANSWER_GENERATION_PROMPT.format(
+    template = ANSWER_GENERATION_PROMPT_SLIM if LOCOMO_SLIM_ANSWER_PROMPT else ANSWER_GENERATION_PROMPT
+    return template.format(
         memories=profile_section + memories_text,
         question=question,
         reference_date=reference_date,
