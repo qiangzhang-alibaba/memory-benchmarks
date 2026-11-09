@@ -109,14 +109,49 @@ All benchmarks accept these common flags:
 --answerer-model MODEL     LLM for answer generation (default: gpt-4o)
 --judge-model MODEL        LLM for judging (default: gpt-4o)
 --provider PROVIDER        LLM provider: openai, anthropic, azure (default: openai)
---top-k N                  Retrieved memories count (default: 200)
+--top-k N                  Primary search depth stored in 'retrieval'.
+                           LOCOMO: defaults to max(--top-k-cutoffs), so no extra
+                           search request is issued (that cutoff reuses it);
+                           pass --top-k 200 explicitly for a wider stored pool.
+                           LongMemEval / BEAM: default 200.
 --top-k-cutoffs LIST       Evaluate at multiple cutoffs (default: 10,20,50,200)
+--rerank                   LOCOMO only: send rerank=true on every search.
+                           REQUIRED for cutoffs above the server's
+                           RERANKER_MAX_OUTPUT_LIMIT (20) - without it the
+                           server's RERANK_BY_DEFAULT path skips reranking for
+                           top_k>20, so e.g. --top-k-cutoffs 50 would run with
+                           no cross-encoder reranking at all. Widens the
+                           candidate pool to min(4*top_k,200) and returns
+                           exactly top_k. Side effect: Category-3 queries get a
+                           pool of 200 and up to 80 results, so cat3 may report
+                           memories_evaluated above the cutoff.
 --predict-only             Stop after search, skip answer+judge
 --evaluate-only            Skip ingest+search, evaluate existing results
 --resume                   Resume from checkpoint
 --backend oss|cloud        Mem0 backend (default: oss)
 --mem0-host URL            Mem0 server URL (default: http://localhost:8888)
 ```
+
+### LOCOMO answer-format flags (shell env only)
+
+Opt-in switches that reshape the answer-generation prompt to lift token-level F1 and cut
+output tokens. They are read at **import time** in `benchmarks/locomo/prompts.py` (before
+`run.py` loads `.env`), so they work **only as real shell env vars** — setting them in
+`.env` has NO effect. With `nohup`, put the assignments at the **far left**
+(`VAR=1 nohup python -m ...`), never after `nohup`.
+
+```bash
+# Recommended for official LOCOMO evals (validated net win):
+LOCOMO_SLIM_ANSWER_PROMPT=1 LOCOMO_CONCISE_ANSWER=1 \
+  python -m benchmarks.locomo.run --project-name my-eval ...
+```
+
+| Flag | Effect | Status |
+|------|--------|--------|
+| `LOCOMO_SLIM_ANSWER_PROMPT=1` | Compact answer template (~903 vs ~2215 prompt tokens) | validated |
+| `LOCOMO_CONCISE_ANSWER=1` | Minimal-answer directive: short phrase, no explanation/enumeration/lead-in | **validated net win** — F1 +9~12pp, output tokens -60%, judge accuracy -0.7~1.5pp (not significant); recommended ON with SLIM for official evals |
+| `LOCOMO_COMPACT_DATES=1` | Shorten per-memory date prefixes `(Sunday, January 01, 2023)`->`(2023-01-01)` | validate first (temporal questions) |
+| `LOCOMO_ENABLE_TOKEN_USAGE=1` | Per-question token usage; equals `--enable-token-usage` (this one DOES work via `.env`) | opt-in |
 
 ### Custom Models
 

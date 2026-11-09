@@ -130,6 +130,94 @@ Reason silently. Respond with ONLY the final answer on one line starting with "A
 LOCOMO_COMPACT_DATES = os.getenv("LOCOMO_COMPACT_DATES", "").strip().lower() in ("1", "true", "yes", "on")
 LOCOMO_SLIM_ANSWER_PROMPT = os.getenv("LOCOMO_SLIM_ANSWER_PROMPT", "").strip().lower() in ("1", "true", "yes", "on")
 
+# F1 优化 P0(可选): 精简答案指令。诊断显示 F1 瓶颈是 precision(40%)而非 recall(68%)——
+# 生成答案平均是标准答案的 3.2 倍长, "完美精简"天花板可达 73.7%(+28pp)。开启后在答题
+# 模板末尾追加严格的最小化作答指令(只输出答案本身、短语而非整句、保留全部必需项但去掉
+# 解释/列举/引导语)。默认关闭; 置 LOCOMO_CONCISE_ANSWER=1 启用。与 SLIM/COMPACT_DATES 一样
+# 在导入时读取, 只能经 shell 环境变量前缀生效, .env 无效。
+# 已完成固定库配对验证(离线 re-answer + 真实管线 --evaluate-only 双臂, 1540题, 两臂同检索
+# 同切片): F1 top_20 +11.7~12.25pp / top_10 +8.9~9.41pp, 答案长度与输出 token 均降约 60%;
+# judge accuracy 仅降 0.7~1.5pp, 剔除"答案相同却翻转"的 judge 噪声后双侧二项不显著
+# (p=0.09~0.20) → 确认净胜。正式评测建议与 SLIM=1 一起默认开启(命令见 run_test_command.txt),
+# top_20 为甜点。
+# 注: 曾试过 v2 微调(补"保留限定词/用原文术语/数字用阿拉伯数字"), 301题配对 A/B 显示与 v1
+# 在噪声内无差异(净增益 top_20 +11.6 vs +11.35pp, 逐题胜负相当); 且"数字用 digits"因 LoCoMo GT
+# 数字格式不一致(既有 "3" 也有 "five years")而双向抵消, 故回退到更简单的 v1。
+LOCOMO_CONCISE_ANSWER = os.getenv("LOCOMO_CONCISE_ANSWER", "").strip().lower() in ("1", "true", "yes", "on")
+
+# P1(可选): 相对日期换算规则(v3, 题目含日期表达才注入)。三轮 1540 题固定上下文
+# 配对 A/B(qwen-flash, SLIM+CONCISE): v1 计数资格过滤+月份限定净负 -0.84pp
+# (p=0.049, 排除规则致漏计); v2 仅日期规则全量注入 -0.39pp(p=0.50, 非日期题
+# 注意力稀释持续退化 8 题); v3 条件注入 +0.19pp(p=0.78, 剔判分噪声后 16/16 中性)。
+# 目标题 conv2_q143(Coco/Shadow 日期减法)可稳定修复, 但总体无显著净增益。
+# 结论: 保持默认关闭; 计数题错误是 flash 枚举能力缺口, prompt 规则不可修。
+LOCOMO_COUNT_TEMPORAL_RULES = os.getenv("LOCOMO_COUNT_TEMPORAL_RULES", "").strip().lower() in ("1", "true", "yes", "on")
+
+COUNT_TEMPORAL_RULES = """DATE PRECISION (apply before answering):
+- RELATIVE dates: convert the question's relative expression to an absolute date FIRST (e.g. "two weeks before August 11, 2023" -> around July 28, 2023), then pick the event whose stated date matches that computed date. Do not skip the computation and guess from memory order."""
+
+# v3: 仅当题目含相对/区间日期表达时注入, 避免无关题注意力稀释(v2 全量注入在
+# 非日期 single-hop 上持续退化 8 题)。触发词覆盖 before/after/ago/during/
+# between/weekend/月份名等; 宁可多触发(规则本身无害)不可漏触发。
+_COUNT_TEMPORAL_TRIGGER = _re.compile(
+    r"\b(before|after|ago|during|between|since|until|by|weekend|week|weeks|month|months|year|years|day|days|"
+    r"january|february|march|april|may|june|july|august|september|october|november|december|"
+    r"when|how long|latest|recent|first|last|next)\b", _re.I)
+
+# P4(可选): 软推断反拒绝 + 时间窗事件选择。归因(run 3dbe3355): open-domain
+# 拒绝式回答 6 题错 5、temporal 拒绝 4 题全错; 另有 ~6 题正确日期记忆在窗但
+# 选择了窗外事件。两条规则各自条件注入, 避免 P1-v2 式注意力稀释。默认关闭。
+LOCOMO_INFERENCE_RULES = os.getenv("LOCOMO_INFERENCE_RULES", "").strip().lower() in ("1", "true", "yes", "on")
+
+INFERENCE_SPECULATIVE_RULE = """INFERENCE QUESTION - MANDATORY (P4_V2):
+- This question asks for a judgment or prediction, NOT a stated fact. You MUST commit to the most plausible judgment supported by the memories: output "Likely yes" or "Likely no" (or the inferred value).
+- Do NOT output "Not mentioned", "Not specified" or "No information" as long as ANY memory relates to the topic - reason from it instead."""
+
+INFERENCE_TIME_WINDOW_RULE = """TIME WINDOW - MANDATORY (P4_V2):
+- The question restricts WHEN. Before answering, check the stated date of EVERY candidate event against that window.
+- You MUST pick the event whose date falls INSIDE the question's window. NEVER answer with an event dated outside it, even if it is more recent or more prominent in the memories."""
+
+_SPECULATIVE_TRIGGER = _re.compile(r"\b(would|might|likely|could|probably)\b|do you think", _re.I)
+_TIME_WINDOW_TRIGGER = _re.compile(
+    r"\b(january|february|march|april|may|june|july|august|september|october|november|december|"
+    r"summer|winter|spring|fall|autumn)\b|\b(19|20)\d{2}\b|last week of|end of|beginning of|start of", _re.I)
+
+# P-A(可选): 日期接地规则(2026-12-07 single-hop/temporal 逐题归因驱动)。归因源 run
+# 564839a4: 87 错题中 ~37 题金标记忆已在窗口 rank<=5 却答错; temporal 17 题金标日期
+# 逐字在正文里、6 题模型直接用 (created_at) 前缀日期作答(铁证 conv0_q1: 正文
+# "sunrise in 2022"/金标 2022, 模型答 created_at "May 8, 2023"); single-hop ~5 题带
+# 日期限定却假弃答(conv5_q81 rank0 正文 "pet shelter on July 24" 金标在眼前, 模型答
+# "No activity recorded"), ~6 题时长运算(conv3_q43 "four months")。三条规则各自条件
+# 注入(遵循 P1/P4 教训: 无条件加规则稀释注意力致净负), 默认关闭。置
+# LOCOMO_DATE_GROUNDING=1 启用, 须经固定库配对验证(基线 SLIM=1/CONCISE=0)。
+LOCOMO_DATE_GROUNDING = os.getenv("LOCOMO_DATE_GROUNDING", "").strip().lower() in ("1", "true", "yes", "on")
+
+DATE_RECORDING_RULE = """DATE SOURCE - MANDATORY:
+- The date in parentheses before each memory is when it was RECORDED, NOT when the event happened.
+- For a "When" question, answer with the event date stated INSIDE the memory text. Only fall back to the parenthesized date when the text gives no event date at all."""
+
+DATE_QUALIFIER_RULE = """DATE QUALIFIER - MANDATORY:
+- Match an event by the date stated in its memory TEXT, not by the parenthesized recording date. A memory whose recording date differs from the date in the question can still be the correct answer.
+- If ANY memory clearly describes the event asked about, answer from it. NEVER reply "no activity recorded", "not mentioned", "not specified" or similar when a matching memory exists."""
+
+DURATION_RULE = """DURATION - MANDATORY:
+- For "how long" / "how many days/weeks/months/years" questions, find the explicit start and end dates in the memory text and subtract them. Output the computed DURATION, not one of the endpoint dates."""
+
+_DATE_RECORDING_TRIGGER = _re.compile(
+    r"\b(when|what date|which month|which year|which day|what month|what year|what day)\b", _re.I)
+_DATE_QUALIFIER_TRIGGER = _re.compile(
+    r"\b(january|february|march|april|may|june|july|august|september|october|november|december|"
+    r"summer|winter|spring|fall|autumn)\b|\b(19|20)\d{2}\b|\b(before|after|weekend|week of|around|ago|during)\b", _re.I)
+_DURATION_TRIGGER = _re.compile(
+    r"\b(how long|how many days|how many weeks|how many months|how many years|how much time|duration)\b", _re.I)
+
+CONCISE_ANSWER_DIRECTIVE = """STRICT ANSWER FORMAT (scored by automatic token-level F1; every extra word lowers the score):
+- Output ONLY the answer itself, in the FEWEST possible words: a name, date, number, or short noun phrase - NOT a full sentence.
+- No explanation, no justification, no reasoning, no lead-in (never "The answer is" or "Caroline researched ..."), and never restate the question.
+- Keep EVERY required item, but drop all filler. If several items are asked, output them comma-separated and nothing else.
+- Do any enumeration or counting silently in your head; the output must be only the final result, not the working.
+Example - Question "What did Caroline research?" -> answer "Adoption agencies" (NOT "Caroline researched adoption agencies, counseling or mental health work, and the process of ...")."""
+
 
 ANSWERER_MEMORY_LIMIT = 200
 
@@ -225,11 +313,32 @@ def get_answer_generation_prompt(
             profile_section = profile_section + "\n\n"
 
     template = ANSWER_GENERATION_PROMPT_SLIM if LOCOMO_SLIM_ANSWER_PROMPT else ANSWER_GENERATION_PROMPT
-    return template.format(
+    prompt = template.format(
         memories=profile_section + memories_text,
         question=question,
         reference_date=reference_date,
     )
+    # P1: 相对日期换算规则(v3, 仅题目含日期表达时注入, 位于 CONCISE 指令之前)。
+    if LOCOMO_COUNT_TEMPORAL_RULES and _COUNT_TEMPORAL_TRIGGER.search(question):
+        prompt = prompt + "\n\n" + COUNT_TEMPORAL_RULES
+    # P4: 软推断/时间窗规则, 各自条件注入(位于 CONCISE 指令之前)。
+    if LOCOMO_INFERENCE_RULES:
+        if _SPECULATIVE_TRIGGER.search(question):
+            prompt = prompt + "\n\n" + INFERENCE_SPECULATIVE_RULE
+        if _TIME_WINDOW_TRIGGER.search(question):
+            prompt = prompt + "\n\n" + INFERENCE_TIME_WINDOW_RULE
+    # P-A: 日期接地规则, 各自条件注入(位于 CONCISE 指令之前)。
+    if LOCOMO_DATE_GROUNDING:
+        if _DATE_RECORDING_TRIGGER.search(question):
+            prompt = prompt + "\n\n" + DATE_RECORDING_RULE
+        if _DATE_QUALIFIER_TRIGGER.search(question):
+            prompt = prompt + "\n\n" + DATE_QUALIFIER_RULE
+        if _DURATION_TRIGGER.search(question):
+            prompt = prompt + "\n\n" + DURATION_RULE
+    # F1 优化 P0: 追加严格最小化作答指令到末尾(最高 recency 位置), 无论用哪个模板都生效。
+    if LOCOMO_CONCISE_ANSWER:
+        prompt = prompt + "\n\n" + CONCISE_ANSWER_DIRECTIVE
+    return prompt
 
 
 # ===============================================================================

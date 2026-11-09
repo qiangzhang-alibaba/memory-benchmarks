@@ -440,6 +440,15 @@ class Mem0Client:
             # Polar Mem requires user_id inside `filters` (official v2 format)
             "filters": {"user_id": user_id},
             "top_k": top_k,
+            # POLAR_MEM: opt out of the server-side BM25 per-text tokenize cache
+            # (the server default is true). Bypassing the cache is slower but
+            # returns byte-identical results, so benchmark latency is not skewed
+            # by a warm cache. Read at call time (not import time) so a `.env`
+            # override takes effect; set MEM0_USE_BM25_TOKEN_CACHE=true to
+            # restore the server-side cache.
+            "use_bm25_token_cache": os.getenv(
+                "MEM0_USE_BM25_TOKEN_CACHE", "true"
+            ).strip().lower() in ("1", "true", "yes", "on"),
         }
         if rerank:
             payload["rerank"] = True

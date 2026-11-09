@@ -32,166 +32,290 @@ def _normalize_answer(s: str) -> str:
     """Lowercase, drop commas/punctuation/articles and collapse whitespace.
 
     Same normalization as the official LoCoMo ``normalize_answer`` (which also
-    strips "and" as an article-like token).
+    strips "and" as an article-like token). Order matters for exact parity:
+    punctuation is removed BEFORE articles, so an article glued to punctuation
+    (e.g. "hide-and-seek") is not split into a standalone "and" and dropped.
     """
-    s = s.replace(",", "")
-    s = re.sub(r"\b(a|an|the|and)\b", " ", s.lower())
+    s = s.replace(",", "").lower()
     exclude = set(string.punctuation)
     s = "".join(ch for ch in s if ch not in exclude)
+    s = re.sub(r"\b(a|an|the|and)\b", " ", s)
     return " ".join(s.split())
 
 
-def _cv_pattern(w: str) -> str:
-    """Consonant/vowel pattern string, with Porter's special 'y' handling.
+# --- Faithful stdlib port of nltk.stem.PorterStemmer (NLTK_EXTENSIONS mode) ---
+# The official LoCoMo evaluation.py stems with ``PorterStemmer()``, whose default
+# mode is NLTK_EXTENSIONS. This mirrors that exact algorithm (same irregular-form
+# pool, same 'y' handling, same step rules) so token_f1/locomo_f1 match the
+# official f1_score/f1 for EVERY token, not just the LoCoMo vocabulary, while
+# keeping the pipeline free of the nltk/regex/numpy runtime dependencies.
 
-    'y' is a consonant at word start or after a vowel, and a vowel after a
-    consonant (so "cycling" -> C V C C V C G..., letting -ing strip to "cycl").
+_PORTER_IRREGULAR = {
+    "sky": ["sky", "skies"],
+    "die": ["dying"],
+    "lie": ["lying"],
+    "tie": ["tying"],
+    "news": ["news"],
+    "inning": ["innings", "inning"],
+    "outing": ["outings", "outing"],
+    "canning": ["cannings", "canning"],
+    "howe": ["howe"],
+    "proceed": ["proceed"],
+    "exceed": ["exceed"],
+    "succeed": ["succeed"],
+}
+_PORTER_POOL: dict[str, str] = {}
+for _key, _vals in _PORTER_IRREGULAR.items():
+    for _val in _vals:
+        _PORTER_POOL[_val] = _key
+
+_VOWELS = frozenset("aeiou")
+
+
+def _is_consonant(word: str, i: int) -> bool:
+    """Porter consonant test; 'y' is a consonant iff the preceding letter is not.
+
+    A run of 'y's is resolved iteratively (not recursively) so a token like
+    "yyyy..." cannot blow the recursion limit.
     """
-    out = []
-    for i, ch in enumerate(w):
-        if ch in "aeiou":
-            out.append("V")
+    if word[i] in _VOWELS:
+        return False
+    if word[i] == "y":
+        negate = False
+        while i > 0 and word[i] == "y":
+            negate = not negate
+            i -= 1
+        return (word[i] not in _VOWELS) != negate
+    return True
+
+
+def _consonant_flags(word: str) -> list[bool]:
+    """Single O(n) pass marking each char True (consonant) / False (vowel)."""
+    flags: list[bool] = []
+    for i, ch in enumerate(word):
+        if ch in _VOWELS:
+            flags.append(False)
         elif ch == "y":
-            prev_vowel = i > 0 and w[i - 1] in "aeiou"
-            out.append("C" if (i == 0 or prev_vowel) else "V")
+            flags.append(True if i == 0 else not flags[i - 1])
         else:
-            out.append("C")
-    return "".join(out)
+            flags.append(True)
+    return flags
 
 
 def _measure(stem: str) -> int:
-    """Porter stemmer m(): number of VC sequences in [C](VC)^m[V]."""
-    cv = _cv_pattern(stem)
-    cv = re.sub(r"C+", "C", cv)
-    cv = re.sub(r"V+", "V", cv)
-    return cv.count("VC")
+    """Porter m(): number of 'vc' transitions in [C](VC)^m[V]."""
+    cv = "".join("c" if is_cons else "v" for is_cons in _consonant_flags(stem))
+    return cv.count("vc")
 
 
-def _has_vowel(stem: str) -> bool:
-    return "V" in _cv_pattern(stem)
+def _has_positive_measure(stem: str) -> bool:
+    return _measure(stem) > 0
 
 
-def _ends_double_consonant(stem: str) -> bool:
-    return len(stem) >= 2 and stem[-1] == stem[-2] and stem[-1] not in "aeiou"
+def _contains_vowel(stem: str) -> bool:
+    return not all(_consonant_flags(stem))
+
+
+def _ends_double_consonant(word: str) -> bool:
+    """Condition *d: word ends with a doubled consonant."""
+    return (
+        len(word) >= 2
+        and word[-1] == word[-2]
+        and _is_consonant(word, len(word) - 1)
+    )
+
+
+def _ends_cvc(word: str) -> bool:
+    """Condition *o, incl. the NLTK_EXTENSIONS 2-letter VC clause."""
+    return (
+        len(word) >= 3
+        and _is_consonant(word, len(word) - 3)
+        and not _is_consonant(word, len(word) - 2)
+        and _is_consonant(word, len(word) - 1)
+        and word[-1] not in ("w", "x", "y")
+    ) or (
+        len(word) == 2
+        and not _is_consonant(word, 0)
+        and _is_consonant(word, 1)
+    )
+
+
+def _replace_suffix(word: str, suffix: str, replacement: str) -> str:
+    if suffix == "":
+        return word + replacement
+    return word[: -len(suffix)] + replacement
+
+
+def _apply_rule_list(word: str, rules: list[tuple]) -> str:
+    """Apply the first applicable (suffix, replacement, condition) rule."""
+    for suffix, replacement, condition in rules:
+        if suffix == "*d" and _ends_double_consonant(word):
+            stem = word[:-2]
+            if condition is None or condition(stem):
+                return stem + replacement
+            return word
+        if word.endswith(suffix):
+            stem = _replace_suffix(word, suffix, "")
+            if condition is None or condition(stem):
+                return stem + replacement
+            return word
+    return word
+
+
+def _step1a(word: str) -> str:
+    if word.endswith("ies") and len(word) == 4:  # NLTK-only: 'dies'->'die', 'flies'->'fli'
+        return _replace_suffix(word, "ies", "ie")
+    return _apply_rule_list(word, [
+        ("sses", "ss", None),
+        ("ies", "i", None),
+        ("ss", "ss", None),
+        ("s", "", None),
+    ])
+
+
+def _step1b(word: str) -> str:
+    if word.endswith("ied"):  # NLTK-only: 'spied'->'spi' but 'died'->'die'
+        if len(word) == 4:
+            return _replace_suffix(word, "ied", "ie")
+        return _replace_suffix(word, "ied", "i")
+    if word.endswith("eed"):
+        stem = _replace_suffix(word, "eed", "")
+        return stem + "ee" if _measure(stem) > 0 else word
+
+    rule_2_or_3_succeeded = False
+    intermediate_stem = word
+    for suffix in ("ed", "ing"):
+        if word.endswith(suffix):
+            intermediate_stem = _replace_suffix(word, suffix, "")
+            if _contains_vowel(intermediate_stem):
+                rule_2_or_3_succeeded = True
+                break
+    if not rule_2_or_3_succeeded:
+        return word
+    return _apply_rule_list(intermediate_stem, [
+        ("at", "ate", None),
+        ("bl", "ble", None),
+        ("iz", "ize", None),
+        ("*d", intermediate_stem[-1],
+         lambda stem: intermediate_stem[-1] not in ("l", "s", "z")),
+        ("", "e", lambda stem: _measure(stem) == 1 and _ends_cvc(stem)),
+    ])
+
+
+def _step1c(word: str) -> str:
+    # NLTK: y->i only when y is preceded by a consonant (and not a lone
+    # consonant), so 'happy'->'happi' but 'enjoy'->'enjoy', 'sky'->'sky'.
+    def nltk_condition(stem: str) -> bool:
+        return len(stem) > 1 and _is_consonant(stem, len(stem) - 1)
+
+    return _apply_rule_list(word, [("y", "i", nltk_condition)])
+
+
+def _step2(word: str) -> str:
+    # NLTK: apply ALLI->AL first and recurse so short stems behave correctly.
+    if word.endswith("alli") and _has_positive_measure(_replace_suffix(word, "alli", "")):
+        return _step2(_replace_suffix(word, "alli", "al"))
+    return _apply_rule_list(word, [
+        ("ational", "ate", _has_positive_measure),
+        ("tional", "tion", _has_positive_measure),
+        ("enci", "ence", _has_positive_measure),
+        ("anci", "ance", _has_positive_measure),
+        ("izer", "ize", _has_positive_measure),
+        ("bli", "ble", _has_positive_measure),
+        ("alli", "al", _has_positive_measure),
+        ("entli", "ent", _has_positive_measure),
+        ("eli", "e", _has_positive_measure),
+        ("ousli", "ous", _has_positive_measure),
+        ("ization", "ize", _has_positive_measure),
+        ("ation", "ate", _has_positive_measure),
+        ("ator", "ate", _has_positive_measure),
+        ("alism", "al", _has_positive_measure),
+        ("iveness", "ive", _has_positive_measure),
+        ("fulness", "ful", _has_positive_measure),
+        ("ousness", "ous", _has_positive_measure),
+        ("aliti", "al", _has_positive_measure),
+        ("iviti", "ive", _has_positive_measure),
+        ("biliti", "ble", _has_positive_measure),
+        ("fulli", "ful", _has_positive_measure),
+        ("logi", "log", lambda stem: _has_positive_measure(word[:-3])),
+    ])
+
+
+def _step3(word: str) -> str:
+    return _apply_rule_list(word, [
+        ("icate", "ic", _has_positive_measure),
+        ("ative", "", _has_positive_measure),
+        ("alize", "al", _has_positive_measure),
+        ("iciti", "ic", _has_positive_measure),
+        ("ical", "ic", _has_positive_measure),
+        ("ful", "", _has_positive_measure),
+        ("ness", "", _has_positive_measure),
+    ])
+
+
+def _step4(word: str) -> str:
+    def measure_gt_1(stem: str) -> bool:
+        return _measure(stem) > 1
+
+    return _apply_rule_list(word, [
+        ("al", "", measure_gt_1),
+        ("ance", "", measure_gt_1),
+        ("ence", "", measure_gt_1),
+        ("er", "", measure_gt_1),
+        ("ic", "", measure_gt_1),
+        ("able", "", measure_gt_1),
+        ("ible", "", measure_gt_1),
+        ("ant", "", measure_gt_1),
+        ("ement", "", measure_gt_1),
+        ("ment", "", measure_gt_1),
+        ("ent", "", measure_gt_1),
+        ("ion", "", lambda stem: _measure(stem) > 1 and stem[-1] in ("s", "t")),
+        ("ou", "", measure_gt_1),
+        ("ism", "", measure_gt_1),
+        ("ate", "", measure_gt_1),
+        ("iti", "", measure_gt_1),
+        ("ous", "", measure_gt_1),
+        ("ive", "", measure_gt_1),
+        ("ize", "", measure_gt_1),
+    ])
+
+
+def _step5a(word: str) -> str:
+    if word.endswith("e"):
+        stem = _replace_suffix(word, "e", "")
+        if _measure(stem) > 1:
+            return stem
+        if _measure(stem) == 1 and not _ends_cvc(stem):
+            return stem
+    return word
+
+
+def _step5b(word: str) -> str:
+    return _apply_rule_list(word, [("ll", "l", lambda stem: _measure(word[:-1]) > 1)])
 
 
 def porter_stem(word: str) -> str:
-    """Compact pure-Python Porter stemmer (algorithm from Porter 1980).
+    """Porter stemmer == ``nltk.stem.PorterStemmer()`` (NLTK_EXTENSIONS default).
 
-    Produces stems equivalent to nltk.stem.PorterStemmer used by the official
-    LoCoMo evaluation for common English words.
+    Faithful stdlib port of nltk's algorithm (the one the official LoCoMo
+    ``evaluation.py`` uses via ``ps.stem``), so ``token_f1``/``locomo_f1``
+    reproduce the official ``f1_score``/``f1`` exactly without requiring
+    nltk / regex / numpy at runtime.
     """
-    w = word.lower()
-    if len(w) <= 2:
-        return w
-
-    # Step 1a
-    if w.endswith("sses"):
-        w = w[:-2]
-    elif w.endswith("ies"):
-        w = w[:-2]
-    elif not w.endswith("ss") and w.endswith("s"):
-        w = w[:-1]
-
-    # Step 1b
-    step1b_extra = False
-    if w.endswith("eed"):
-        stem = w[:-3]
-        if _measure(stem) > 0:
-            w = w[:-1]
-    elif w.endswith("ed"):
-        stem = w[:-2]
-        if _has_vowel(stem):
-            w = stem
-            step1b_extra = True
-    elif w.endswith("ing"):
-        stem = w[:-3]
-        if _has_vowel(stem):
-            w = stem
-            step1b_extra = True
-
-    if step1b_extra:
-        if w.endswith("at") or w.endswith("bl") or w.endswith("iz"):
-            w += "e"
-        elif _ends_double_consonant(w) and w[-1] not in "lsz":
-            w = w[:-1]
-        elif _measure(w) == 1 and _ends_cvc_simple(w):
-            w += "e"
-
-    # Step 1c
-    if w.endswith("y") and _has_vowel(w[:-1]):
-        w = w[:-1] + "i"
-
-    # Step 2
-    step2 = {
-        "ational": "ate", "tional": "tion", "enci": "ence", "anci": "ance",
-        "izer": "ize", "abli": "able", "alli": "al", "entli": "ent",
-        "eli": "e", "ousli": "ous", "ization": "ize", "ation": "ate",
-        "ator": "ate", "alism": "al", "iveness": "ive", "fulness": "ful",
-        "ousness": "ous", "aliti": "al", "iviti": "ive", "biliti": "ble",
-    }
-    for suffix, repl in step2.items():
-        if w.endswith(suffix):
-            stem = w[: -len(suffix)]
-            if _measure(stem) > 0:
-                w = stem + repl
-            break
-
-    # Step 3
-    step3 = {
-        "icate": "ic", "ative": "", "alize": "al",
-        "iciti": "ic", "ical": "ic", "ful": "", "ness": "",
-    }
-    for suffix, repl in step3.items():
-        if w.endswith(suffix):
-            stem = w[: -len(suffix)]
-            if _measure(stem) > 0:
-                w = stem + repl
-            break
-
-    # Step 4: (m>1 on the STEM) SUFFIX -> "", except -ion where the stem must
-    # end in s/t. Classic Porter measures m on the remaining stem, not the
-    # full word (so "disable"->"dis" has m=1 and is NOT stripped to "dis").
-    step4_suffixes = (
-        "al", "ance", "ence", "er", "ic", "able", "ible", "ant",
-        "ement", "ment", "ent", "ion", "ou", "ism", "ate", "iti",
-        "ous", "ive", "ize",
-    )
-    for suffix in step4_suffixes:
-        if w.endswith(suffix):
-            stem = w[: -len(suffix)]
-            if _measure(stem) > 1:
-                if suffix == "ion":
-                    if stem and stem[-1] in "st":
-                        w = stem
-                else:
-                    w = stem
-            break
-
-    # Step 5a
-    if w.endswith("e"):
-        stem = w[:-1]
-        if _measure(stem) > 1 or (_measure(stem) == 1 and not _ends_cvc_simple(stem)):
-            w = stem
-    # Step 5b
-    if _measure(w) > 1 and _ends_double_consonant(w) and w[-1] == "l":
-        w = w[:-1]
-
-    return w
-
-
-def _ends_cvc_simple(w: str) -> bool:
-    """*o condition: ends C-V-C where the final consonant is not w, x or y.
-
-    Vowels are aeiou; y counts as a consonant everywhere except when it is the
-    final letter, which is excluded via the w/x/y check (classic Porter *o).
-    """
-    if len(w) < 3:
-        return False
-    c1, v, c2 = w[-3], w[-2], w[-1]
-    if c2 in "aeiouwxy" or v not in "aeiou" or c1 in "aeiou":
-        return False
-    return True
+    stem = word.lower()
+    if stem in _PORTER_POOL:
+        return _PORTER_POOL[stem]
+    if len(word) <= 2:
+        return stem
+    stem = _step1a(stem)
+    stem = _step1b(stem)
+    stem = _step1c(stem)
+    stem = _step2(stem)
+    stem = _step3(stem)
+    stem = _step4(stem)
+    stem = _step5a(stem)
+    stem = _step5b(stem)
+    return stem
 
 
 def token_f1(prediction: str, ground_truth: str) -> float:
@@ -222,10 +346,12 @@ def locomo_f1(prediction: str, ground_truth: str, category: int) -> float:
     - categories 2/3/4: plain stemmed token F1 (official ``f1_score``).
     """
     if category == 1:
-        preds = [p.strip() for p in prediction.split(",") if p.strip()]
-        gts = [g.strip() for g in ground_truth.split(",") if g.strip()]
-        if not preds or not gts:
-            return token_f1(prediction, ground_truth)
+        # Official evaluation.py ``f1``: split on comma WITHOUT dropping empty
+        # parts, then take the mean over each ground-truth part of the best
+        # prediction match. Mirrored exactly (no empty-filtering / no fallback)
+        # so multi-hop scores are bit-identical to the official metric.
+        preds = [p.strip() for p in prediction.split(",")]
+        gts = [g.strip() for g in ground_truth.split(",")]
         return statistics.mean(
             max(token_f1(p, gt) for p in preds) for gt in gts
         )

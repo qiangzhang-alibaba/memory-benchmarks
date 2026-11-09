@@ -413,6 +413,7 @@ async def process_question(
     logger: Any,
     score_debug: bool = False,
     enable_token_usage: bool = False,
+    rerank: bool = False,
 ) -> dict[str, Any]:
     """Process a single question: search + answer + judge at multiple cutoffs.
 
@@ -426,8 +427,13 @@ async def process_question(
     total_start = time.monotonic()
 
     # --- Search ---
+    # Primary search. Its results are stored in 'retrieval' and also feed the
+    # cutoff whose top_k equals `top_k` (see the reuse branch in the loop below),
+    # so it is not an extra request on top of the per-cutoff ones. Callers
+    # default top_k to max(cutoffs), making the total number of search requests
+    # per question exactly len(cutoffs).
     start = time.monotonic()
-    search_results = await mem0.search(question, user_id, top_k=top_k, score_debug=score_debug)
+    search_results = await mem0.search(question, user_id, top_k=top_k, rerank=rerank, score_debug=score_debug)
     search_latency = (time.monotonic() - start) * 1000
 
     formatted, query_debug = format_search_results(search_results)
@@ -476,14 +482,22 @@ async def process_question(
     for c in cutoffs:
         label = cutoff_label(c)
 
-        # Independent search at this cutoff's own top_k, timed separately so each
-        # cutoff reports its true retrieval latency (a top_10 search can be faster
-        # than top_200, e.g. less reranking / less data transferred).
-        c_search_start = time.monotonic()
-        c_results = await mem0.search(question, user_id, top_k=c, score_debug=score_debug)
-        c_search_latency = (time.monotonic() - c_search_start) * 1000
-        sliced, _ = format_search_results(c_results)
-        sliced = dedupe_memories(sliced)  # POLAR_TOKEN_OPT B: 文本级去重(当前库为 no-op)
+        if c == top_k:
+            # This cutoff asks for the same top_k as the primary search, so reuse
+            # those results instead of issuing a duplicate request. `formatted` is
+            # kept undeduped in 'retrieval' exactly as before; dedupe_memories
+            # returns a new list, so the stored pool is unaffected.
+            c_search_latency = search_latency
+            sliced = dedupe_memories(formatted)  # POLAR_TOKEN_OPT B: 文本级去重(当前库为 no-op)
+        else:
+            # Independent search at this cutoff's own top_k, timed separately so each
+            # cutoff reports its true retrieval latency (a top_10 search can be faster
+            # than top_200, e.g. less reranking / less data transferred).
+            c_search_start = time.monotonic()
+            c_results = await mem0.search(question, user_id, top_k=c, rerank=rerank, score_debug=score_debug)
+            c_search_latency = (time.monotonic() - c_search_start) * 1000
+            sliced, _ = format_search_results(c_results)
+            sliced = dedupe_memories(sliced)  # POLAR_TOKEN_OPT B: 文本级去重(当前库为 no-op)
 
         # Generate answer
         gen_prompt = get_answer_generation_prompt(question, sliced, reference_date=reference_date_human, user_profile=user_profile)
@@ -786,8 +800,35 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--provider", default="openai", help="LLM provider (openai, anthropic, azure)")
     parser.add_argument("--judge-provider", default=None, help="Judge provider (defaults to --provider)")
     parser.add_argument("--conversations", default="0,1,2,3,4,5,6,7,8,9", help="Comma-separated conversation indices")
-    parser.add_argument("--top-k", type=int, default=200, help="Number of search results to retrieve")
+    parser.add_argument(
+        "--top-k",
+        type=int,
+        default=None,
+        help=(
+            "top_k of the primary search whose results are stored in 'retrieval'. "
+            "Defaults to max(--top-k-cutoffs), so the run issues only one search "
+            "per cutoff (that largest cutoff reuses the primary search) and no "
+            "extra top-200 request. Set it explicitly (e.g. --top-k 200) to store "
+            "a wider pool for later --evaluate-only replay at higher cutoffs; that "
+            "adds one search per question."
+        ),
+    )
     parser.add_argument("--top-k-cutoffs", default="10,20,50,200", help="Comma-separated cutoffs for evaluation")
+    parser.add_argument(
+        "--rerank",
+        action="store_true",
+        help=(
+            "Send rerank=true on every search, so the server applies cross-encoder "
+            "reranking in explicit 'limit' mode (candidate pool min(4*top_k, 200), "
+            "returns exactly top_k). This is REQUIRED for cutoffs above the server's "
+            "RERANKER_MAX_OUTPUT_LIMIT (20): without the flag the server's "
+            "RERANK_BY_DEFAULT path only reranks top_k<=20, so e.g. "
+            "--top-k-cutoffs 50 would run with NO reranking at all. Note it also "
+            "enables the Category-3 pool expansion (pool 200, output up to 80), so "
+            "cat3 questions may return more memories than top_k. Default: off "
+            "(the field is omitted, which the server treats as its default path)."
+        ),
+    )
     parser.add_argument("--max-workers", type=int, default=10, help="Max parallel workers")
     parser.add_argument("--output-dir", default="results/locomo", help="Output directory")
     parser.add_argument("--predict-only", action="store_true", help="Skip answer+judge, only ingest+search")
@@ -858,6 +899,11 @@ async def async_main() -> None:
     logger = setup_logging("locomo", debug=args.debug)
 
     cutoffs = parse_cutoffs(args.top_k_cutoffs)
+    # Primary search top_k. Defaulting it to the largest cutoff means the run
+    # issues exactly one search per cutoff (that cutoff reuses the primary
+    # search) instead of an additional top-200 request per question. An explicit
+    # --top-k overrides this and restores the separate wider primary search.
+    primary_top_k = args.top_k if args.top_k is not None else (max(cutoffs) if cutoffs else 200)
     categories = [int(c) for c in args.categories.split(",")]
     conv_indices = [int(c) for c in args.conversations.split(",")]
 
@@ -870,6 +916,23 @@ async def async_main() -> None:
     print(f"  Judge: {args.judge_model} ({args.judge_provider or args.provider})")
     print(f"  Conversations: {args.conversations}")
     print(f"  Cutoffs: {args.top_k_cutoffs}")
+    # Search requests issued per question: one per distinct cutoff, plus the
+    # primary search only when its top_k is not already covered by a cutoff.
+    n_searches = len(set(cutoffs)) + (0 if primary_top_k in cutoffs else 1)
+    reuse_note = f" (reused by the top_{primary_top_k} cutoff)" if primary_top_k in cutoffs else " (separate request)"
+    print(f"  Primary search top_k: {primary_top_k}{reuse_note}")
+    print(f"  Search requests per question: {n_searches}")
+    # Explicit rerank matters above the server's RERANKER_MAX_OUTPUT_LIMIT (20):
+    # without it, the server's RERANK_BY_DEFAULT path skips reranking entirely for
+    # any cutoff > 20, so those cutoffs fall back to raw hybrid scores.
+    print(
+        "  Rerank: "
+        + (
+            "ON (explicit rerank=true, limit mode)"
+            if args.rerank
+            else "off (field omitted; server default reranks only top_k<=20)"
+        )
+    )
 
     # Load dataset
     if args.dataset_path:
@@ -967,7 +1030,7 @@ async def async_main() -> None:
                 "answerer_model": args.answerer_model,
                 "judge_model": args.judge_model,
                 "provider": args.provider,
-                "top_k": args.top_k,
+                "top_k": primary_top_k,
                 "top_k_cutoffs": [cutoff_label(c) for c in cutoffs],
                 "total_questions": len(all_evaluations),
                 "categories": categories,
@@ -1098,7 +1161,7 @@ async def async_main() -> None:
                     answerer=answerer,
                     judge_llm=judge_llm,
                     cutoffs=cutoffs,
-                    top_k=args.top_k,
+                    top_k=primary_top_k,
                     reference_date_human=ref_date_human,
                     user_profile=user_profile,
                     evidence_lookup=evidence_lookup,
@@ -1106,6 +1169,7 @@ async def async_main() -> None:
                     logger=logger,
                     score_debug=args.score_debug,
                     enable_token_usage=args.enable_token_usage,
+                    rerank=args.rerank,
                 )
 
                 # Save per-question result
@@ -1149,7 +1213,7 @@ async def async_main() -> None:
             }
             s, t, j = latency["search"], latency["answer"], latency["judge"]
             print(f"\nLatency measurements (p50 median / p95 95th percentile, in seconds):")
-            print(f"  Search time (primary top_k={args.top_k}): p50={s['p50_s']:.3f}s, p95={s['p95_s']:.3f}s ({s['count']} queries)")
+            print(f"  Search time (primary top_k={primary_top_k}): p50={s['p50_s']:.3f}s, p95={s['p95_s']:.3f}s ({s['count']} queries)")
             print(f"  Total time (primary search + one answer): p50={t['p50_s']:.3f}s, p95={t['p95_s']:.3f}s ({t['count']} questions)")
             print(f"  Judge time (reference only):   p50={j['p50_s']:.3f}s, p95={j['p95_s']:.3f}s ({j['count']} questions)")
 
@@ -1185,7 +1249,8 @@ async def async_main() -> None:
                     "answerer_model": args.answerer_model,
                     "judge_model": args.judge_model,
                     "provider": args.provider,
-                    "top_k": args.top_k,
+                    "top_k": primary_top_k,
+                    "rerank": args.rerank,
                     "top_k_cutoffs": [cutoff_label(c) for c in cutoffs],
                     "total_questions": len(all_evaluations),
                     "categories": categories,
