@@ -523,6 +523,7 @@ async def process_question_answerer(
     predict_only: bool,
     logger: Any,
     score_debug: bool = False,
+    keyword_search: bool = False,
     existing_search_results: list | None = None,
 ) -> dict[str, Any]:
     """Process a question in answerer mode: search + generate answer + judge.
@@ -550,7 +551,7 @@ async def process_question_answerer(
     else:
         start = time.monotonic()
         search_results = await mem0.search(
-            question_text, user_id, top_k=top_k, score_debug=score_debug,
+            question_text, user_id, top_k=top_k, score_debug=score_debug, keyword_search=keyword_search,
         )
         search_latency = (time.monotonic() - start) * 1000
         formatted, query_debug = format_search_results(search_results)
@@ -594,7 +595,7 @@ async def process_question_answerer(
         # Mirrors the LOCOMO runner's per-cutoff latency semantics.
         c_search_start = time.monotonic()
         c_results = await mem0.search(
-            question_text, user_id, top_k=c, score_debug=score_debug,
+            question_text, user_id, top_k=c, score_debug=score_debug, keyword_search=keyword_search,
         )
         c_search_latency = (time.monotonic() - c_search_start) * 1000
         sliced, _ = format_search_results(c_results)
@@ -678,6 +679,7 @@ async def process_question_retrieval(
     predict_only: bool,
     logger: Any,
     score_debug: bool = False,
+    keyword_search: bool = False,
 ) -> dict[str, Any]:
     """Process a question in retrieval mode: search + judge memories directly.
 
@@ -694,7 +696,7 @@ async def process_question_retrieval(
     # --- Search ---
     start = time.monotonic()
     search_results = await mem0.search(
-        question_text, user_id, top_k=top_k, score_debug=score_debug,
+        question_text, user_id, top_k=top_k, score_debug=score_debug, keyword_search=keyword_search,
     )
     search_latency = (time.monotonic() - start) * 1000
 
@@ -737,7 +739,7 @@ async def process_question_retrieval(
         # Retrieval mode has no answer generation, so latency_ms == search.
         c_search_start = time.monotonic()
         c_results = await mem0.search(
-            question_text, user_id, top_k=c, score_debug=score_debug,
+            question_text, user_id, top_k=c, score_debug=score_debug, keyword_search=keyword_search,
         )
         c_search_latency = (time.monotonic() - c_search_start) * 1000
         sliced, _ = format_search_results(c_results)
@@ -1075,6 +1077,11 @@ def parse_args() -> argparse.Namespace:
         help="Include score breakdowns in output",
     )
     parser.add_argument(
+        "--keyword-search", action=argparse.BooleanOptionalAction, default=False,
+        help="Send keyword_search on every search request (request-level BM25 "
+             "keyword leg toggle). Default false; use --keyword-search to enable.",
+    )
+    parser.add_argument(
         "--dataset-path", default=None,
         help="Path to local longmemeval dataset JSON",
     )
@@ -1312,6 +1319,7 @@ async def async_main() -> None:
                 "judge_model": args.judge_model,
                 "provider": args.provider,
                 "top_k": args.top_k,
+                "keyword_search": args.keyword_search,
                 "top_k_cutoffs": [cutoff_label(c) for c in cutoffs],
                 "total_questions": len(all_evaluations),
                 "question_types": sorted(type_counts.keys()),
@@ -1448,6 +1456,7 @@ async def async_main() -> None:
                             predict_only=args.predict_only,
                             logger=logger,
                             score_debug=args.score_debug,
+                            keyword_search=args.keyword_search,
                         )
                     else:
                         # Use existing search results from predict-only run if available
@@ -1467,6 +1476,7 @@ async def async_main() -> None:
                             predict_only=args.predict_only,
                             logger=logger,
                             score_debug=args.score_debug,
+                            keyword_search=args.keyword_search,
                             existing_search_results=existing_search,
                         )
 
@@ -1543,6 +1553,7 @@ async def async_main() -> None:
                     "judge_model": args.judge_model,
                     "provider": args.provider,
                     "top_k": args.top_k,
+                    "keyword_search": args.keyword_search,
                     "top_k_cutoffs": [cutoff_label(c) for c in cutoffs],
                     "total_questions": len(all_evaluations),
                     "question_types": sorted(type_counts.keys()),

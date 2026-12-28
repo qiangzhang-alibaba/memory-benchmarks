@@ -329,16 +329,22 @@ class Mem0Client:
         top_k: int = 200,
         rerank: bool = False,
         score_debug: bool = False,
+        keyword_search: bool | None = None,
     ) -> list[dict]:
-        """Search memories. Returns list of results sorted by score descending."""
-        if self.mode in ("oss", "mem0"):
-            return await self._search_oss(query, user_id, top_k, rerank)
-        elif self.mode == "polarmem":
-            return await self._search_polarmem(query, user_id, top_k, rerank, score_debug)
-        else:
-            return await self._search_cloud(query, user_id, top_k, rerank, score_debug)
+        """Search memories. Returns list of results sorted by score descending.
 
-    async def _search_oss(self, query, user_id, top_k, rerank) -> list[dict]:
+        keyword_search: request-level toggle for the server-side BM25 keyword
+        leg. None omits the field (server default applies); True/False sends
+        it explicitly on every search request.
+        """
+        if self.mode in ("oss", "mem0"):
+            return await self._search_oss(query, user_id, top_k, rerank, keyword_search=keyword_search)
+        elif self.mode == "polarmem":
+            return await self._search_polarmem(query, user_id, top_k, rerank, score_debug, keyword_search=keyword_search)
+        else:
+            return await self._search_cloud(query, user_id, top_k, rerank, score_debug, keyword_search=keyword_search)
+
+    async def _search_oss(self, query, user_id, top_k, rerank, keyword_search=None) -> list[dict]:
         """Search via OSS server."""
         session = await self._get_session()
         payload: dict[str, Any] = {
@@ -351,6 +357,8 @@ class Mem0Client:
         }
         if rerank:
             payload["rerank"] = True
+        if keyword_search is not None:
+            payload["keyword_search"] = keyword_search
 
         for attempt in range(self.max_retries):
             try:
@@ -401,7 +409,7 @@ class Mem0Client:
                     logger.error("SEARCH failed after %d attempts for user=%s", self.max_retries, user_id)
                     return []
 
-    async def _search_cloud(self, query, user_id, top_k, rerank, score_debug) -> list[dict]:
+    async def _search_cloud(self, query, user_id, top_k, rerank, score_debug, keyword_search=None) -> list[dict]:
         """Search via Mem0 cloud V3 API."""
         session = await self._get_session()
         payload: dict[str, Any] = {
@@ -412,6 +420,8 @@ class Mem0Client:
         }
         if score_debug:
             payload["score_debug"] = True
+        if keyword_search is not None:
+            payload["keyword_search"] = keyword_search
 
         for attempt in range(self.max_retries):
             try:
@@ -432,7 +442,7 @@ class Mem0Client:
                     logger.error("SEARCH failed after %d attempts for user=%s", self.max_retries, user_id)
                     return []
 
-    async def _search_polarmem(self, query, user_id, top_k, rerank, score_debug) -> list[dict]:
+    async def _search_polarmem(self, query, user_id, top_k, rerank, score_debug, keyword_search=None) -> list[dict]:
         """Search via a Mem0-compatible v2 REST API (Polar Mem)."""
         session = await self._get_session()
         payload: dict[str, Any] = {
@@ -452,6 +462,8 @@ class Mem0Client:
         }
         if rerank:
             payload["rerank"] = True
+        if keyword_search is not None:
+            payload["keyword_search"] = keyword_search
 
         for attempt in range(self.max_retries):
             try:

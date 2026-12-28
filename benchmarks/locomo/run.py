@@ -414,6 +414,7 @@ async def process_question(
     score_debug: bool = False,
     enable_token_usage: bool = False,
     rerank: bool = False,
+    keyword_search: bool = False,
 ) -> dict[str, Any]:
     """Process a single question: search + answer + judge at multiple cutoffs.
 
@@ -433,7 +434,7 @@ async def process_question(
     # default top_k to max(cutoffs), making the total number of search requests
     # per question exactly len(cutoffs).
     start = time.monotonic()
-    search_results = await mem0.search(question, user_id, top_k=top_k, rerank=rerank, score_debug=score_debug)
+    search_results = await mem0.search(question, user_id, top_k=top_k, rerank=rerank, score_debug=score_debug, keyword_search=keyword_search)
     search_latency = (time.monotonic() - start) * 1000
 
     formatted, query_debug = format_search_results(search_results)
@@ -494,7 +495,7 @@ async def process_question(
             # cutoff reports its true retrieval latency (a top_10 search can be faster
             # than top_200, e.g. less reranking / less data transferred).
             c_search_start = time.monotonic()
-            c_results = await mem0.search(question, user_id, top_k=c, rerank=rerank, score_debug=score_debug)
+            c_results = await mem0.search(question, user_id, top_k=c, rerank=rerank, score_debug=score_debug, keyword_search=keyword_search)
             c_search_latency = (time.monotonic() - c_search_start) * 1000
             sliced, _ = format_search_results(c_results)
             sliced = dedupe_memories(sliced)  # POLAR_TOKEN_OPT B: 文本级去重(当前库为 no-op)
@@ -845,6 +846,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--resume", action="store_true", help="Resume from checkpoint")
     parser.add_argument("--debug", action="store_true", help="Verbose logging")
     parser.add_argument("--score-debug", action="store_true", help="Include score breakdowns in output")
+    parser.add_argument(
+        "--keyword-search", action=argparse.BooleanOptionalAction, default=False,
+        help="Send keyword_search on every search request (request-level BM25 "
+             "keyword leg toggle). Default false; use --keyword-search to enable.",
+    )
     parser.add_argument("--enable-token-usage", action="store_true",
                         help="Enable token usage statistics: capture per-question answerer/judge usage, "
                              "print run-level + per-cutoff summaries, and write them to the result JSON. "
@@ -1170,6 +1176,7 @@ async def async_main() -> None:
                     score_debug=args.score_debug,
                     enable_token_usage=args.enable_token_usage,
                     rerank=args.rerank,
+                    keyword_search=args.keyword_search,
                 )
 
                 # Save per-question result
@@ -1251,6 +1258,7 @@ async def async_main() -> None:
                     "provider": args.provider,
                     "top_k": primary_top_k,
                     "rerank": args.rerank,
+                    "keyword_search": args.keyword_search,
                     "top_k_cutoffs": [cutoff_label(c) for c in cutoffs],
                     "total_questions": len(all_evaluations),
                     "categories": categories,

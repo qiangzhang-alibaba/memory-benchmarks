@@ -12,6 +12,7 @@ Answer generation prompt adapted from:
     https://github.com/xiaowu0162/LongMemEval/blob/main/src/generation/run_generation.py
 """
 
+import os as _os
 from datetime import datetime as _datetime, timezone as _timezone
 from typing import List, Dict, Any
 
@@ -54,6 +55,7 @@ Before answering, reason step-by-step silently in your head. Do NOT write out an
 - List every relevant memory; try to list all memories relevant to what the user wants to do! Eg. List memory of Payment management apps if query is about paying someone; list memory of travel management apps if query is about going somewhere.
 
 - For counting: enumerate each item with date. Apply the question's EXACT verb/qualifier strictly (e.g., "LED" = leader only, "BAKED" = completed baking only, "RAISED" = total from events user participated in (include team/event totals), "COMPLETED writing" = each distinct finished piece). Count multiple items in a single memory separately. Do a SECOND full scan of all memories after initial count — items at positions 30-200 are commonly missed. Verify each item is a completed action (past tense), not a plan ("plans to", "intends to").
+- EVENT AUTHENTICITY CHECK (counting questions): only count actions the user EXPLICITLY reports as DONE ("I baked/made/finished/visited X", "it turned out..."). Do NOT count: (a) recipe/formula content or cooking/how-to advice — a memory listing ingredients or steps is NOT evidence the user ever made it; (b) writing tasks (blog posts, articles, essays ABOUT a recipe/topic — discussing or writing about X is NOT doing X); (c) plans/intentions ("plans to", "thinking of", "will", "going to") with no later memory confirming execution; (d) items the user merely asked about or was recommended by the assistant. When unsure whether an action actually happened, do NOT count it.
 - For cross-topic computation: scan ALL memories for each needed fact independently — they're often in unrelated conversations. List: (a) what you need, (b) where each appears, (c) the computation.
 - For temporal questions: identify dates, compute intervals from {question_date}
 - CONTEXT CHECK: Before using a memory's value, verify it applies to the SAME context as the question. A wake-up time "while traveling" is NOT the same as a regular weekday wake-up time. A "general daily" schedule may conflict with a "specific weekday" schedule — always prefer the more specific memory that matches the question's context. List the context of each memory (weekday routine vs. travel vs. weekend vs. specific day) and only use values from the matching context.
@@ -98,6 +100,7 @@ When asked to count all instances of an event *before* a specific one, obviously
 8. **Yes/no and comparison**: "Did I ever do X?" with no matching memory = "No." For comparisons, find both values across all memories and compare directly.
 
 9. **Actions vs intentions**: Use the date of actual execution, not the plan date. "Decided to" or "took X for servicing" = action initiated. Only treat as plan if explicit future-tense ("plans to", "will"). A plan with a specified date and no update = assume completed on that date. If a later memory confirms execution, use the execution date — it supersedes the earlier plan.
+EXCEPTION for COUNTING questions: the EVENT AUTHENTICITY CHECK above overrides this heuristic — plans/intentions NEVER count unless a memory explicitly confirms the action was completed; recipe discussions, writing tasks, and assistant recommendations never count as user actions.
 
 When a query asks: "when I decided to do X", it means they are asking when X was actually done.
 
@@ -151,6 +154,51 @@ Today's Date: {question_date}
 Question: {question}
 
 IMPORTANT: Do NOT include any thinking or reasoning in your output — respond with ONLY your final answer."""
+
+
+# ===============================================================================
+# EXPLICIT CoT VARIANT (A/B gated by LME_ANSWER_COT=1)
+# ===============================================================================
+# Weak answerer models (e.g. qwen-flash) often fail to follow the "reason
+# silently" instruction on counting / preference questions. This variant lets
+# the model reason visibly inside <mem_thinking> tags; run.py already strips
+# those tags and the "ANSWER:" prefix before judging, so the judge still sees
+# only the final answer. Built programmatically from the base prompt so all
+# domain rules stay in sync automatically.
+
+_COT_REASONING_BLOCK = """Before answering, you MUST write out your reasoning inside <mem_thinking>...</mem_thinking> tags, then output your final answer after "ANSWER:". The reasoning is stripped before evaluation — be thorough and explicit:
+
+- For COUNTING questions: inside <mem_thinking>, build a numbered event table. For EACH candidate event write: (a) date, (b) one-line description, (c) source memory position, (d) authenticity verdict — DONE only if the user explicitly reports the action as completed; mark NOT countable if the memory is a recipe/formula or how-to advice (ingredients/steps ≠ the user made it), a writing task (blog post/article ABOUT the topic ≠ doing it), a plan/intention ("plans to", "thinking of", "will") without confirmed execution, or something merely asked about/recommended. MERGE rows that describe the SAME real-world event even when dates or wording differ (e.g. "baked cookies May 18" and "first used convection for cookies May 25" may be one event retold later with a wrong date — prefer the date from the memory recorded closest to the event). Mark events outside the question's date window as NOT countable. After the table, write the final count = number of countable DISTINCT events (DONE + in-window only), then re-scan all memories once more for missed events.
+- For SUGGESTION / PREFERENCE questions: inside <mem_thinking>, first list (a) items/tools the user ALREADY owns relevant to the question, (b) the user's stated preferences and anti-preferences, (c) memories that are semantically similar but OFF-TOPIC for this question (e.g. hydration reminders when the question is about phone battery). Then draft suggestions ONLY around (a) and (b); every suggestion must directly address the question's actual problem. Explicitly drop every off-topic memory listed in (c) from the answer.
+- For other questions: reason step-by-step inside <mem_thinking> (list relevant memories, dates, computations), then give the final answer.
+
+After </mem_thinking>, output "ANSWER:" followed by ONLY the final answer — no reasoning, no event tables, no notes."""
+
+
+def _build_cot_prompt() -> str:
+    """Derive the CoT variant from ANSWER_GENERATION_PROMPT (single source of truth)."""
+    start = ANSWER_GENERATION_PROMPT.index("Before answering, reason step-by-step silently")
+    end = ANSWER_GENERATION_PROMPT.index("Rules:\n")
+    base = (
+        ANSWER_GENERATION_PROMPT[:start]
+        + _COT_REASONING_BLOCK
+        + "\n\n"
+        + ANSWER_GENERATION_PROMPT[end:]
+    )
+    # The tail instruction contradicts visible CoT; replace it.
+    base = base.replace(
+        "IMPORTANT: Do NOT include any thinking or reasoning in your output — respond with ONLY your final answer.",
+        'IMPORTANT: Reason inside <mem_thinking> tags, then output "ANSWER:" followed by ONLY your final answer.',
+    )
+    return base
+
+
+ANSWER_GENERATION_PROMPT_COT = _build_cot_prompt()
+
+
+def _answer_cot_enabled() -> bool:
+    """LME_ANSWER_COT=1 enables the explicit-CoT answer prompt (default off)."""
+    return _os.environ.get("LME_ANSWER_COT", "0").strip().lower() in ("1", "true", "yes", "on")
 
 
 def _to_human_date(iso_str: str) -> str:
@@ -249,7 +297,9 @@ def get_answer_generation_prompt(
         if profile_section:
             profile_section = profile_section + "\n\n"
 
-    return ANSWER_GENERATION_PROMPT.format(
+    return (
+        ANSWER_GENERATION_PROMPT_COT if _answer_cot_enabled() else ANSWER_GENERATION_PROMPT
+    ).format(
         memories=profile_section + memories_text,
         question_date=question_date,
         question=question,
