@@ -589,16 +589,22 @@ async def process_question_answerer(
     for c in cutoffs:
         label = cutoff_label(c)
 
-        # Independent search at this cutoff's own top_k, timed separately so
-        # each cutoff reports its true retrieval latency (a top_10 search can
-        # be faster than top_200, e.g. less reranking / less data transferred).
-        # Mirrors the LOCOMO runner's per-cutoff latency semantics.
-        c_search_start = time.monotonic()
-        c_results = await mem0.search(
-            question_text, user_id, top_k=c, score_debug=score_debug, keyword_search=keyword_search,
-        )
-        c_search_latency = (time.monotonic() - c_search_start) * 1000
-        sliced, _ = format_search_results(c_results)
+        # If this cutoff asks for the same top_k as the primary search, reuse
+        # those results instead of issuing a duplicate request (mirrors LOCOMO).
+        # Otherwise search independently at this cutoff's own top_k, timed
+        # separately so each cutoff reports its true retrieval latency (a
+        # top_10 search can be faster than top_200, e.g. less reranking / less
+        # data transferred).
+        if c == top_k:
+            c_search_latency = search_latency
+            sliced = formatted
+        else:
+            c_search_start = time.monotonic()
+            c_results = await mem0.search(
+                question_text, user_id, top_k=c, score_debug=score_debug, keyword_search=keyword_search,
+            )
+            c_search_latency = (time.monotonic() - c_search_start) * 1000
+            sliced, _ = format_search_results(c_results)
 
         # Sort chronologically for the answerer (natural timeline)
         sliced_chrono = sorted(sliced, key=lambda x: x.get("created_at") or "")
@@ -734,15 +740,20 @@ async def process_question_retrieval(
     for c in cutoffs:
         label = cutoff_label(c)
 
-        # Independent search at this cutoff's own top_k, timed separately so
-        # each cutoff reports its true retrieval latency (mirrors LOCOMO).
+        # Reuse the primary search when this cutoff matches its top_k (mirrors
+        # LOCOMO); otherwise search independently, timed separately so each
+        # cutoff reports its true retrieval latency.
         # Retrieval mode has no answer generation, so latency_ms == search.
-        c_search_start = time.monotonic()
-        c_results = await mem0.search(
-            question_text, user_id, top_k=c, score_debug=score_debug, keyword_search=keyword_search,
-        )
-        c_search_latency = (time.monotonic() - c_search_start) * 1000
-        sliced, _ = format_search_results(c_results)
+        if c == top_k:
+            c_search_latency = search_latency
+            sliced = formatted
+        else:
+            c_search_start = time.monotonic()
+            c_results = await mem0.search(
+                question_text, user_id, top_k=c, score_debug=score_debug, keyword_search=keyword_search,
+            )
+            c_search_latency = (time.monotonic() - c_search_start) * 1000
+            sliced, _ = format_search_results(c_results)
 
         prompt = get_retrieval_judge_prompt(
             question=question_text,
@@ -1036,8 +1047,9 @@ def parse_args() -> argparse.Namespace:
         help="Evaluation mode: retrieval (judge memories) or answerer (generate+judge)",
     )
     parser.add_argument(
-        "--top-k", type=int, default=200,
-        help="Number of search results to retrieve",
+        "--top-k", type=int, default=None,
+        help="Number of search results for the primary search. Defaults to "
+             "max(cutoffs) so that cutoff reuses the primary search (mirrors LOCOMO).",
     )
     parser.add_argument(
         "--top-k-cutoffs", default="10,20,50,200",
@@ -1155,6 +1167,12 @@ async def async_main() -> None:
     logger = setup_logging("longmemeval", debug=args.debug)
 
     cutoffs = parse_cutoffs(args.top_k_cutoffs)
+    # Primary search top_k. Defaulting it to the largest cutoff means the run
+    # issues exactly one search per cutoff (that cutoff reuses the primary
+    # search) instead of an additional wider request per question. An explicit
+    # --top-k overrides this and restores the separate wider primary search.
+    # Mirrors the LOCOMO runner.
+    primary_top_k = args.top_k if args.top_k is not None else (max(cutoffs) if cutoffs else 200)
     selected_types = (
         [t.strip() for t in args.question_types.split(",") if t.strip()]
         if args.question_types
@@ -1170,7 +1188,12 @@ async def async_main() -> None:
     print(f"  Answerer: {args.answerer_model} ({args.provider})")
     print(f"  Judge: {args.judge_model} ({args.judge_provider or args.provider})")
     print(f"  Cutoffs: {args.top_k_cutoffs}")
-    print(f"  Top-K: {args.top_k}")
+    # Search requests issued per question: one per distinct cutoff, plus the
+    # primary search only when its top_k is not already covered by a cutoff.
+    n_searches = len(set(cutoffs)) + (0 if primary_top_k in cutoffs else 1)
+    reuse_note = f" (reused by the top_{primary_top_k} cutoff)" if primary_top_k in cutoffs else " (separate request)"
+    print(f"  Primary search top_k: {primary_top_k}{reuse_note}")
+    print(f"  Search requests per question: {n_searches}")
 
     # Load dataset
     if args.dataset_path:
@@ -1318,7 +1341,7 @@ async def async_main() -> None:
                 "answerer_model": args.answerer_model,
                 "judge_model": args.judge_model,
                 "provider": args.provider,
-                "top_k": args.top_k,
+                "top_k": primary_top_k,
                 "keyword_search": args.keyword_search,
                 "top_k_cutoffs": [cutoff_label(c) for c in cutoffs],
                 "total_questions": len(all_evaluations),
@@ -1451,7 +1474,7 @@ async def async_main() -> None:
                             mem0=mem0,
                             judge_llm=judge_llm,
                             cutoffs=cutoffs,
-                            top_k=args.top_k,
+                            top_k=primary_top_k,
                             user_profile=user_profile,
                             predict_only=args.predict_only,
                             logger=logger,
@@ -1471,7 +1494,7 @@ async def async_main() -> None:
                             answerer=answerer,
                             judge_llm=judge_llm,
                             cutoffs=cutoffs,
-                            top_k=args.top_k,
+                            top_k=primary_top_k,
                             user_profile=user_profile,
                             predict_only=args.predict_only,
                             logger=logger,
@@ -1552,7 +1575,7 @@ async def async_main() -> None:
                     "answerer_model": args.answerer_model,
                     "judge_model": args.judge_model,
                     "provider": args.provider,
-                    "top_k": args.top_k,
+                    "top_k": primary_top_k,
                     "keyword_search": args.keyword_search,
                     "top_k_cutoffs": [cutoff_label(c) for c in cutoffs],
                     "total_questions": len(all_evaluations),
