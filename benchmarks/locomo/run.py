@@ -413,7 +413,7 @@ async def process_question(
     logger: Any,
     score_debug: bool = False,
     enable_token_usage: bool = False,
-    rerank: bool = False,
+    rerank: bool | None = None,
     keyword_search: bool = False,
 ) -> dict[str, Any]:
     """Process a single question: search + answer + judge at multiple cutoffs.
@@ -817,17 +817,20 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--top-k-cutoffs", default="10,20,50,200", help="Comma-separated cutoffs for evaluation")
     parser.add_argument(
         "--rerank",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=None,
         help=(
-            "Send rerank=true on every search, so the server applies cross-encoder "
-            "reranking in explicit 'limit' mode (candidate pool min(4*top_k, 200), "
-            "returns exactly top_k). This is REQUIRED for cutoffs above the server's "
-            "RERANKER_MAX_OUTPUT_LIMIT (20): without the flag the server's "
+            "Request-level rerank toggle sent on every search. --rerank sends "
+            "rerank=true (server applies cross-encoder reranking in explicit "
+            "'limit' mode: candidate pool min(4*top_k, 200), returns exactly "
+            "top_k). REQUIRED for cutoffs above the server's "
+            "RERANKER_MAX_OUTPUT_LIMIT (20): without it the server's "
             "RERANK_BY_DEFAULT path only reranks top_k<=20, so e.g. "
             "--top-k-cutoffs 50 would run with NO reranking at all. Note it also "
             "enables the Category-3 pool expansion (pool 200, output up to 80), so "
-            "cat3 questions may return more memories than top_k. Default: off "
-            "(the field is omitted, which the server treats as its default path)."
+            "cat3 questions may return more memories than top_k. --no-rerank "
+            "sends rerank=false (force reranking OFF). Default: field omitted "
+            "(server default path applies)."
         ),
     )
     parser.add_argument("--max-workers", type=int, default=10, help="Max parallel workers")
@@ -935,8 +938,10 @@ async def async_main() -> None:
         "  Rerank: "
         + (
             "ON (explicit rerank=true, limit mode)"
-            if args.rerank
-            else "off (field omitted; server default reranks only top_k<=20)"
+            if args.rerank is True
+            else "OFF (explicit rerank=false, forced off)"
+            if args.rerank is False
+            else "default (field omitted; server default reranks only top_k<=20)"
         )
     )
 

@@ -523,6 +523,7 @@ async def process_question_answerer(
     predict_only: bool,
     logger: Any,
     score_debug: bool = False,
+    rerank: bool | None = None,
     keyword_search: bool = False,
     existing_search_results: list | None = None,
 ) -> dict[str, Any]:
@@ -551,7 +552,7 @@ async def process_question_answerer(
     else:
         start = time.monotonic()
         search_results = await mem0.search(
-            question_text, user_id, top_k=top_k, score_debug=score_debug, keyword_search=keyword_search,
+            question_text, user_id, top_k=top_k, rerank=rerank, score_debug=score_debug, keyword_search=keyword_search,
         )
         search_latency = (time.monotonic() - start) * 1000
         formatted, query_debug = format_search_results(search_results)
@@ -601,7 +602,7 @@ async def process_question_answerer(
         else:
             c_search_start = time.monotonic()
             c_results = await mem0.search(
-                question_text, user_id, top_k=c, score_debug=score_debug, keyword_search=keyword_search,
+                question_text, user_id, top_k=c, rerank=rerank, score_debug=score_debug, keyword_search=keyword_search,
             )
             c_search_latency = (time.monotonic() - c_search_start) * 1000
             sliced, _ = format_search_results(c_results)
@@ -685,6 +686,7 @@ async def process_question_retrieval(
     predict_only: bool,
     logger: Any,
     score_debug: bool = False,
+    rerank: bool | None = None,
     keyword_search: bool = False,
 ) -> dict[str, Any]:
     """Process a question in retrieval mode: search + judge memories directly.
@@ -702,7 +704,7 @@ async def process_question_retrieval(
     # --- Search ---
     start = time.monotonic()
     search_results = await mem0.search(
-        question_text, user_id, top_k=top_k, score_debug=score_debug, keyword_search=keyword_search,
+        question_text, user_id, top_k=top_k, rerank=rerank, score_debug=score_debug, keyword_search=keyword_search,
     )
     search_latency = (time.monotonic() - start) * 1000
 
@@ -750,7 +752,7 @@ async def process_question_retrieval(
         else:
             c_search_start = time.monotonic()
             c_results = await mem0.search(
-                question_text, user_id, top_k=c, score_debug=score_debug, keyword_search=keyword_search,
+                question_text, user_id, top_k=c, rerank=rerank, score_debug=score_debug, keyword_search=keyword_search,
             )
             c_search_latency = (time.monotonic() - c_search_start) * 1000
             sliced, _ = format_search_results(c_results)
@@ -1089,6 +1091,12 @@ def parse_args() -> argparse.Namespace:
         help="Include score breakdowns in output",
     )
     parser.add_argument(
+        "--rerank", action=argparse.BooleanOptionalAction, default=None,
+        help="Request-level rerank toggle sent on every search. --rerank sends "
+             "rerank=true (force cross-encoder reranking on); --no-rerank sends "
+             "rerank=false (force off). Default: field omitted (server default).",
+    )
+    parser.add_argument(
         "--keyword-search", action=argparse.BooleanOptionalAction, default=False,
         help="Send keyword_search on every search request (request-level BM25 "
              "keyword leg toggle). Default false; use --keyword-search to enable.",
@@ -1194,6 +1202,16 @@ async def async_main() -> None:
     reuse_note = f" (reused by the top_{primary_top_k} cutoff)" if primary_top_k in cutoffs else " (separate request)"
     print(f"  Primary search top_k: {primary_top_k}{reuse_note}")
     print(f"  Search requests per question: {n_searches}")
+    print(
+        "  Rerank: "
+        + (
+            "ON (explicit rerank=true)"
+            if args.rerank is True
+            else "OFF (explicit rerank=false, forced off)"
+            if args.rerank is False
+            else "default (field omitted; server default applies)"
+        )
+    )
 
     # Load dataset
     if args.dataset_path:
@@ -1342,6 +1360,7 @@ async def async_main() -> None:
                 "judge_model": args.judge_model,
                 "provider": args.provider,
                 "top_k": primary_top_k,
+                "rerank": args.rerank,
                 "keyword_search": args.keyword_search,
                 "top_k_cutoffs": [cutoff_label(c) for c in cutoffs],
                 "total_questions": len(all_evaluations),
@@ -1479,6 +1498,7 @@ async def async_main() -> None:
                             predict_only=args.predict_only,
                             logger=logger,
                             score_debug=args.score_debug,
+                            rerank=args.rerank,
                             keyword_search=args.keyword_search,
                         )
                     else:
@@ -1499,6 +1519,7 @@ async def async_main() -> None:
                             predict_only=args.predict_only,
                             logger=logger,
                             score_debug=args.score_debug,
+                            rerank=args.rerank,
                             keyword_search=args.keyword_search,
                             existing_search_results=existing_search,
                         )
@@ -1576,6 +1597,7 @@ async def async_main() -> None:
                     "judge_model": args.judge_model,
                     "provider": args.provider,
                     "top_k": primary_top_k,
+                    "rerank": args.rerank,
                     "keyword_search": args.keyword_search,
                     "top_k_cutoffs": [cutoff_label(c) for c in cutoffs],
                     "total_questions": len(all_evaluations),

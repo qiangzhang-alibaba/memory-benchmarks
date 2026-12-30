@@ -327,11 +327,15 @@ class Mem0Client:
         query: str,
         user_id: str,
         top_k: int = 200,
-        rerank: bool = False,
+        rerank: bool | None = None,
         score_debug: bool = False,
         keyword_search: bool | None = None,
     ) -> list[dict]:
         """Search memories. Returns list of results sorted by score descending.
+
+        rerank: request-level toggle for server-side cross-encoder reranking.
+        None omits the field (server default applies); True/False sends it
+        explicitly (force reranking on / off per request).
 
         keyword_search: request-level toggle for the server-side BM25 keyword
         leg. None omits the field (server default applies); True/False sends
@@ -355,8 +359,8 @@ class Mem0Client:
             "limit": top_k,
             "top_k": top_k,
         }
-        if rerank:
-            payload["rerank"] = True
+        if rerank is not None:
+            payload["rerank"] = rerank
         if keyword_search is not None:
             payload["keyword_search"] = keyword_search
 
@@ -416,8 +420,9 @@ class Mem0Client:
             "query": query,
             "filters": {"user_id": user_id},
             "top_k": top_k,
-            "rerank": rerank,
         }
+        if rerank is not None:
+            payload["rerank"] = rerank
         if score_debug:
             payload["score_debug"] = True
         if keyword_search is not None:
@@ -460,8 +465,8 @@ class Mem0Client:
                 "MEM0_USE_BM25_TOKEN_CACHE", "true"
             ).strip().lower() in ("1", "true", "yes", "on"),
         }
-        if rerank:
-            payload["rerank"] = True
+        if rerank is not None:
+            payload["rerank"] = rerank
         if keyword_search is not None:
             payload["keyword_search"] = keyword_search
 
